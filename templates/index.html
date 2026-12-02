@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Catatan Transaksi Jo-E Craft</title>
+<style>
+  :root { --bg:#f4f6f5; --panel:#fff; --ink:#17302b; --muted:#5d716c; --line:#d5dedb;
+          --accent:#0f6b5c; --accent-ink:#fff; --danger:#a1352b; --warn:#b7791f; --head:#e4ece9; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1b18; --panel:#16251f; --ink:#e3eeea; --muted:#8fa59f; --line:#2a3e38;
+            --accent:#4cc3ad; --accent-ink:#08201b; --danger:#ff8f84; --warn:#f0b44c; --head:#1d3029; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1240px; margin: 0 auto; padding: 28px 20px 64px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  textarea { width:100%; min-height:130px; padding:12px; resize:vertical; background:var(--panel); color:var(--ink);
+             border:1px solid var(--line); border-radius:8px; font:inherit; }
+  input[type="search"] { padding:7px 10px; border:1px solid var(--line); border-radius:8px; background:var(--panel);
+                         color:var(--ink); font:inherit; }
+  .bar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:12px 0 22px; }
+  .sp { flex:1; }
+  button, .btn, select { padding:7px 12px; border-radius:8px; border:1px solid var(--line); background:var(--panel);
+                         color:var(--ink); font:inherit; cursor:pointer; text-decoration:none; }
+  button.primary { background:var(--accent); color:var(--accent-ink); border-color:var(--accent); font-weight:600; padding:9px 16px; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  #msg { color:var(--muted); } #msg.error { color:var(--danger); }
+  .wrap { overflow-x:auto; border:1px solid var(--line); border-radius:8px; background:var(--panel); }
+  table { border-collapse:collapse; min-width:1500px; width:100%; }
+  th, td { padding:8px 10px; text-align:left; border-bottom:1px solid var(--line); vertical-align:top; white-space:nowrap; }
+  th { background:var(--head); font-size:.82rem; font-weight:600; }
+  td select { padding:3px 6px; font-size:.9rem; }
+  td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  td.wide { white-space:normal; min-width:200px; max-width:260px; }
+  td[contenteditable]:hover { background:var(--head); }
+  tr.perlu_dicek td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
+  tr.dibatalkan td { opacity:.5; }
+  .empty { text-align:center; color:var(--muted); padding:28px; }
+  .del { color:var(--danger); padding:3px 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Catatan Transaksi Jo-E Craft</h1>
+  <p class="sub">Tulis pesan seperti chat ke bot. Hasilnya diubah menjadi baris tabel dan disimpan ke database.</p>
+
+  <textarea id="pesan" placeholder="Contoh:&#10;bayar upah penyulam Kubar 430rb transfer&#10;jual pouch ulap doyo 2 tunai 1jt3&#10;pake uang pribadi bayar listrik workshop 130rb"></textarea>
+  <div class="bar">
+    <button class="primary" id="run">Proses &amp; simpan</button>
+    <span id="msg" role="status"></span>
+    <span class="sp"></span>
+    <label>Status <select id="filter"><option value="">Semua</option></select></label>
+    <label for="search">Cari</label>
+    <input id="search" type="search" placeholder="Cari transaksi..." autocomplete="off">
+    <a class="btn" href="/api/export.csv">Unduh CSV</a>
+  </div>
+
+  <div class="wrap"><table><thead id="head"></thead><tbody id="body"></tbody></table></div>
+  <div class="bar" style="margin:12px 0">
+    <button id="prev" type="button">Sebelumnya</button>
+    <span id="page-info" role="status" aria-live="polite"></span>
+    <button id="next" type="button">Berikutnya</button>
+  </div>
+  <p class="sub" style="margin-top:8px">Sel bisa diedit langsung dan otomatis tersimpan. Tanggal dan jam adalah waktu saat pesan diinput.</p>
+</main>
+
+<script>
+const ENUMS = {{ enums|tojson }};
+const COLS = ["tanggal","jam","pesan_asli","keterangan","kategori","jenis","nominal","uang_dari","dipakai_untuk","metode_bayar","status","bacaan_bot"];
+const READONLY = ["tanggal","jam","pesan_asli"];
+const $ = id => document.getElementById(id);
+const PAGE_SIZE = 10;
+let allRows = [];
+let currentPage = 1;
+const say = (t, err = false) => { $("msg").textContent = t; $("msg").className = err ? "error" : ""; };
+const rp = n => n == null ? "" : Number(n).toLocaleString("id-ID");
+const shown = (r, c) => c === "nominal" ? rp(r[c]) : (r[c] ?? "");
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, { headers: { "Content-Type": "application/json" }, ...opts });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Terjadi kesalahan.");
+  return data;
+}
+
+$("head").innerHTML = "<tr><th>no</th>" + COLS.map(c => `<th>${c}</th>`).join("") + "<th></th></tr>";
+ENUMS.status.forEach(s => $("filter").add(new Option(s, s)));
+
+function cell(row, c) {
+  const td = document.createElement("td");
+  if (c === "nominal") td.className = "num";
+  if (ENUMS[c]) {
+    const sel = document.createElement("select");
+    sel.innerHTML = '<option value="">-</option>' + ENUMS[c].map(o => `<option${o === row[c] ? " selected" : ""}>${o}</option>`).join("");
+    sel.onchange = () => save(row.nomor, c, sel.value);
+    td.appendChild(sel);
+  } else if (READONLY.includes(c)) {
+    td.textContent = row[c] ?? "";
+    if (c === "pesan_asli") td.className = "wide";
+  } else {
+    td.contentEditable = "true";
+    if (c === "keterangan" || c === "bacaan_bot") td.classList.add("wide");
+    td.textContent = shown(row, c);
+    td.onblur = () => { const v = td.textContent.trim(); if (v !== shown(row, c)) save(row.nomor, c, v); };
+  }
+  return td;
+}
+
+function draw(rows, emptyMessage) {
+  const body = $("body");
+  body.innerHTML = rows.length ? "" : `<tr><td class="empty" colspan="14">${emptyMessage}</td></tr>`;
+  rows.forEach(row => {
+    const tr = document.createElement("tr");
+    tr.className = row.status;
+    const no = document.createElement("td"); no.textContent = row.nomor; tr.appendChild(no);
+    COLS.forEach(c => tr.appendChild(cell(row, c)));
+    const del = document.createElement("td");
+    del.innerHTML = '<button class="del" title="Hapus">Hapus</button>';
+    del.firstChild.onclick = async () => {
+      if (!confirm("Hapus transaksi no " + row.nomor + "?")) return;
+      try { await api("/api/transaksi/" + row.nomor, { method: "DELETE" }); } catch (e) { say(e.message, true); }
+      load();
+    };
+    tr.appendChild(del);
+    body.appendChild(tr);
+  });
+}
+
+function render() {
+  const query = $("search").value.trim().toLocaleLowerCase("id-ID");
+  const filtered = allRows.filter(row => !query || [row.nomor, ...COLS.map(c => row[c])]
+    .some(value => String(value ?? "").toLocaleLowerCase("id-ID").includes(query)));
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  currentPage = Math.min(currentPage, pageCount);
+  const start = (currentPage - 1) * PAGE_SIZE;
+  const emptyMessage = $("search").value.trim() || $("filter").value
+    ? "Tidak ada transaksi yang cocok."
+    : "Belum ada data.";
+  draw(filtered.slice(start, start + PAGE_SIZE), emptyMessage);
+  $("page-info").textContent = `${filtered.length} transaksi · Halaman ${currentPage} dari ${pageCount}`;
+  $("prev").disabled = currentPage === 1;
+  $("next").disabled = currentPage === pageCount;
+}
+
+async function load() {
+  try {
+    const f = $("filter").value;
+    allRows = (await api("/api/transaksi" + (f ? "?status=" + encodeURIComponent(f) : ""))).rows;
+    render();
+  } catch (e) { say(e.message, true); }
+}
+
+async function save(nomor, field, value) {
+  try {
+    await api("/api/transaksi/" + nomor, { method: "PATCH", body: JSON.stringify({ [field]: value }) });
+    say("Perubahan tersimpan.");
+  } catch (e) { say(e.message, true); }
+  load();
+}
+
+$("run").onclick = async () => {
+  const pesan = $("pesan").value.trim();
+  if (!pesan) return say("Pesan masih kosong.", true);
+  $("run").disabled = true; say("Memproses...");
+  try {
+    const d = await api("/api/proses", { method: "POST", body: JSON.stringify({ pesan }) });
+    const cek = d.rows.filter(r => r.status === "perlu_dicek").length;
+    say(`${d.rows.length} transaksi disimpan` + (cek ? `, ${cek} perlu dicek.` : "."));
+    $("pesan").value = "";
+    load();
+  } catch (e) { say(e.message, true); }
+  finally { $("run").disabled = false; }
+};
+
+$("filter").onchange = () => { currentPage = 1; load(); };
+$("search").oninput = () => { currentPage = 1; render(); };
+$("prev").onclick = () => { if (currentPage > 1) { currentPage--; render(); } };
+$("next").onclick = () => {
+  if ($("next").disabled) return;
+  currentPage++;
+  render();
+};
+load();
+</script>
+</body>
+</html>

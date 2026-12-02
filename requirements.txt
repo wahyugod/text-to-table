@@ -1,0 +1,9 @@
+flask>=3.0
+openai>=1.40
+python-dotenv>=1.0
+sqlalchemy>=2.0
+pandas>=2.0
+openpyxl>=3.1
+# Driver database (pasang salah satu jika tidak memakai SQLite):
+pymysql
+# psycopg2-binary -> PostgreSQL
