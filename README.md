@@ -19,6 +19,9 @@ Contoh:
 - Tanggal dan jam otomatis diisi dari **waktu saat pesan diinput** (default WITA).
 - Cek silang nominal: angka di pesan (`430rb`, `1jt3`, `250k`, `Rp 1.500.000`) dibaca ulang oleh kode. Jika berbeda dengan hasil model, atau nominal di bawah Rp1.000, baris ditandai `perlu_dicek`.
 - Tabel bisa diedit langsung (perubahan otomatis tersimpan), difilter berdasarkan status, dihapus, dan diekspor ke CSV.
+- Ringkasan arus kas bulanan menampilkan pemasukan, pengeluaran usaha, dana tercampur, dan saldo akhir kas + bank.
+- Login satu akun owner melindungi halaman, API, dan ekspor CSV.
+- Bot Telegram menerima pesan transaksi lewat long polling dan menyimpan hasilnya ke database yang sama.
 - Database fleksibel lewat satu variabel `DATABASE_URL`: SQLite (default), MySQL/MariaDB (phpMyAdmin), atau PostgreSQL.
 - Skrip impor untuk memuat data contoh dari Excel.
 
@@ -70,6 +73,11 @@ Buka `.env`, lalu isi `GEMINI_API_KEY`.
 | `DATABASE_URL`    | tidak | `sqlite:///joecraft.db` | Alamat database (lihat bagian berikut)           |
 | `PORT`            | tidak | `8000`                  | Port web server lokal                            |
 | `TZ_OFFSET_HOURS` | tidak | `8`                     | Selisih jam dari UTC. WIB = 7, WITA = 8, WIT = 9 |
+| `AUTH_USERNAME`   | ya    | -                       | Nama pengguna owner untuk login                  |
+| `AUTH_PASSWORD`   | ya    | -                       | Kata sandi owner; simpan hanya di `.env`          |
+| `FLASK_SECRET_KEY` | tidak | acak saat mulai         | Kunci cookie sesi; isi nilai acak agar sesi tetap berlaku setelah restart |
+| `TELEGRAM_BOT_TOKEN` | untuk bot | -                    | Token rahasia bot dari BotFather                 |
+| `TELEGRAM_ALLOWED_CHAT_ID` | untuk bot | -               | ID chat privat yang diizinkan mencatat transaksi |
 
 Setelah mengubah `.env`, hentikan server (Ctrl+C) lalu jalankan ulang. File `.env` hanya dibaca saat server dimulai.
 
@@ -147,6 +155,23 @@ Skrip ini menolak berjalan jika tabel sudah berisi data, supaya tidak terjadi du
 4. Klik sel mana saja untuk mengedit. Perubahan tersimpan otomatis.
 5. Gunakan filter **Status** untuk menyaring baris, dan **Unduh CSV** untuk mengekspor semua data.
 
+### Ringkasan arus kas dan login
+
+- Isi `AUTH_USERNAME` dan `AUTH_PASSWORD` di `.env`, lalu jalankan ulang aplikasi. Satu akun owner dipakai untuk masuk; semua API dan ekspor CSV ikut dilindungi.
+- Pilih bulan pada ringkasan. Angka hanya menghitung transaksi berstatus `tercatat`; `perlu_dicek` dan `dibatalkan` tidak dihitung.
+- `Pengeluaran usaha` mencakup transaksi untuk usaha, termasuk yang dibayar dengan uang pribadi. `Dana tercampur` memisahkan uang pribadi untuk usaha dan kas usaha untuk kebutuhan pribadi.
+- Isi saldo awal setiap bulan agar saldo akhir kas + bank dapat dihitung. Rumusnya: `saldo awal + pemasukan - semua pengeluaran dari kas usaha`. Transaksi uang pribadi untuk usaha tercatat sebagai pengeluaran usaha, tetapi tidak mengurangi saldo kas + bank usaha.
+- Tabel `saldo_awal_bulanan` dibuat otomatis saat aplikasi mulai. `FLASK_SECRET_KEY` boleh dibiarkan kosong untuk prototipe lokal; sesi login akan berakhir saat server dimulai ulang.
+
+### Integrasi Telegram
+
+1. Buat bot lewat Telegram `@BotFather`, lalu simpan token langsung di `.env` sebagai `TELEGRAM_BOT_TOKEN`. Jangan kirim atau commit token.
+2. Jalankan `python telegram_bot.py --discover`, kirim `/start` ke bot, lalu salin `private_chat_id` yang tercetak ke `TELEGRAM_ALLOWED_CHAT_ID`. Mode ini hanya menampilkan ID chat, tidak memproses isi pesan.
+3. Hentikan mode discovery dengan `Ctrl+C`, lalu jalankan `python telegram_bot.py` di terminal terpisah. Flask tidak perlu restart untuk bot; database MySQL/SQLite yang sama harus tersedia.
+4. Kirim teks transaksi ke bot. Bot menyimpan transaksi lewat fungsi pemrosesan yang sama dan membalas ringkasan hasilnya. Hanya chat privat yang ID-nya cocok dengan allowlist yang diproses.
+
+Telegram tidak mengirim update dengan long polling selama webhook aktif untuk bot yang sama. Jika token pernah dipakai dengan webhook, hapus webhook lewat konfigurasi Bot API sebelum menjalankan polling.
+
 ## Kolom dan nilai yang diizinkan
 
 | Kolom            | Isi                                                                                |
@@ -179,6 +204,8 @@ Aturan ini ada di `SYSTEM_PROMPT` dan fungsi `normalisasi()` pada `app.py`. Ubah
 
 | Method   | Endpoint                            | Fungsi                                                             |
 | -------- | ----------------------------------- | ------------------------------------------------------------------ |
+| `GET`    | `/api/ringkasan?bulan=2026-12`      | Ringkasan bulan: pemasukan, pengeluaran usaha, dana tercampur, saldo |
+| `PUT`    | `/api/saldo-awal`                   | Simpan saldo awal untuk bulan yang dipilih                          |
 | `POST`   | `/api/proses`                       | Body `{"pesan": "..."}`. Membaca pesan dan menyimpan hasilnya      |
 | `GET`    | `/api/transaksi?status=perlu_dicek` | Daftar transaksi (maks. 500, terbaru dulu). `status` opsional      |
 | `PATCH`  | `/api/transaksi/<nomor>`            | Ubah kolom yang boleh diedit, contoh body `{"status": "tercatat"}` |
@@ -218,7 +245,7 @@ for m in client.models.list():
 
 - **Jangan membagikan atau meng-commit `.env`.** File ini berisi API key. `.gitignore` sudah mengecualikannya.
 - Pesan transaksi dikirim ke Google (Gemini API). Pada tier gratis, Google menyatakan data dapat dipakai untuk memperbaiki produknya. Untuk data keuangan asli pelanggan, gunakan tier berbayar dan periksa kebijakan privasinya.
-- Aplikasi ini **tidak punya login**. Jangan membuka port ke jaringan publik atau internet dalam kondisi apa adanya.
+- Aplikasi memakai satu akun owner dari `.env`, tanpa peran pengguna atau pembatasan percobaan login. Jangan membuka port ke jaringan publik atau internet dalam kondisi apa adanya.
 - Mode `debug=True` hanya untuk pengembangan lokal. Jangan dipakai di server publik.
 
 ## Batasan

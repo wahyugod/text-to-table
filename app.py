@@ -1,18 +1,29 @@
 import csv
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 from datetime import date, datetime, timedelta, timezone
 
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, redirect, render_template, request, session, url_for
 from openai import OpenAI
 from sqlalchemy import BigInteger, Date, String, Text, create_engine, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 load_dotenv()
 app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true",
+)
+app.permanent_session_lifetime = timedelta(hours=12)
+AUTH_USERNAME = os.getenv("AUTH_USERNAME", "").strip()
+AUTH_PASSWORD = os.getenv("AUTH_PASSWORD", "")
 
 WITA = timezone(timedelta(hours=int(os.getenv("TZ_OFFSET_HOURS", "8"))))
 MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
@@ -56,7 +67,72 @@ class Transaksi(Base):
     bacaan_bot: Mapped[str | None] = mapped_column(Text)
 
 
+class SaldoAwalBulanan(Base):
+    __tablename__ = "saldo_awal_bulanan"
+    bulan: Mapped[str] = mapped_column(String(7), primary_key=True)
+    nominal: Mapped[int] = mapped_column(BigInteger)
+
+
+class TelegramUpdate(Base):
+    __tablename__ = "telegram_update"
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+
+
 Base.metadata.create_all(engine)
+
+
+def csrf_token():
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["_csrf_token"] = token
+    return token
+
+
+def same_secret(left, right):
+    return hmac.compare_digest(str(left).encode("utf-8"), str(right).encode("utf-8"))
+
+
+def valid_csrf_token():
+    expected = session.get("_csrf_token", "")
+    supplied = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token", "")
+    return bool(expected and supplied and hmac.compare_digest(expected, supplied))
+
+
+@app.context_processor
+def inject_csrf_token():
+    return {"csrf_token": csrf_token()}
+
+
+@app.before_request
+def protect_app():
+    if request.endpoint == "static":
+        return None
+    if request.endpoint == "login":
+        if request.method == "GET":
+            csrf_token()
+        elif request.method == "POST" and not valid_csrf_token():
+            return render_template(
+                "login.html",
+                configured=bool(AUTH_USERNAME and AUTH_PASSWORD),
+                error="Sesi formulir kedaluwarsa. Muat ulang halaman lalu coba lagi.",
+            ), 400
+        return None
+
+    if not AUTH_USERNAME or not AUTH_PASSWORD:
+        if request.path.startswith("/api/"):
+            return jsonify(error="Autentikasi belum dikonfigurasi. Isi AUTH_USERNAME dan AUTH_PASSWORD di .env."), 503
+        return redirect(url_for("login"))
+
+    if session.get("owner") != AUTH_USERNAME:
+        if request.path.startswith("/api/"):
+            return jsonify(error="Sesi login berakhir. Silakan masuk kembali."), 401
+        return redirect(url_for("login"))
+
+    if request.method in {"POST", "PATCH", "DELETE"} and not valid_csrf_token():
+        if request.path.startswith("/api/"):
+            return jsonify(error="Token keamanan tidak valid. Muat ulang halaman lalu coba lagi."), 400
+        return "Permintaan tidak valid. Muat ulang halaman lalu coba lagi.", 400
 
 
 def to_dict(t):
@@ -157,20 +233,131 @@ def normalisasi(item, pesan):
 
 
 # ---------- Routes ----------
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    configured = bool(AUTH_USERNAME and AUTH_PASSWORD)
+    if configured and session.get("owner") == AUTH_USERNAME:
+        return redirect(url_for("index"))
+
+    error = None
+    if request.method == "POST":
+        if not configured:
+            error = "Isi AUTH_USERNAME dan AUTH_PASSWORD di .env, lalu jalankan ulang aplikasi."
+        else:
+            username = request.form.get("username", "")
+            password = request.form.get("password", "")
+            if same_secret(username, AUTH_USERNAME) and same_secret(password, AUTH_PASSWORD):
+                session.clear()
+                session.permanent = True
+                session["owner"] = AUTH_USERNAME
+                csrf_token()
+                return redirect(url_for("index"))
+            error = "Nama pengguna atau kata sandi salah."
+
+    return render_template("login.html", configured=configured, error=error)
+
+
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
 @app.get("/")
 def index():
-    return render_template("index.html", enums=ENUMS)
+    return render_template("index.html", enums=ENUMS, default_month=datetime.now(WITA).strftime("%Y-%m"))
 
 
-@app.post("/api/proses")
-def proses():
-    pesan = (request.get_json(silent=True) or {}).get("pesan", "").strip()
+@app.get("/api/ringkasan")
+def ringkasan():
+    bulan = request.args.get("bulan", datetime.now(WITA).strftime("%Y-%m"))
+    if not re.fullmatch(r"\d{4}-\d{2}", bulan):
+        return jsonify(error="Format bulan harus YYYY-MM."), 400
+    try:
+        year, month_number = (int(part) for part in bulan.split("-"))
+        mulai = date(year, month_number, 1)
+    except ValueError:
+        return jsonify(error="Bulan tidak valid."), 400
+    berikutnya = date(year + (month_number == 12), month_number % 12 + 1, 1)
+
+    with Session(engine) as s:
+        rows = s.scalars(
+            select(Transaksi).where(
+                Transaksi.tanggal >= mulai,
+                Transaksi.tanggal < berikutnya,
+                Transaksi.status == "tercatat",
+            )
+        ).all()
+        saldo_awal = s.get(SaldoAwalBulanan, bulan)
+
+    nominal = lambda row: int(row.nominal or 0)
+    pemasukan = sum(nominal(row) for row in rows if row.jenis == "masuk")
+    pengeluaran_usaha = sum(
+        nominal(row) for row in rows if row.jenis == "keluar" and row.dipakai_untuk == "usaha"
+    )
+    pribadi_ke_usaha = sum(
+        nominal(row) for row in rows
+        if row.jenis == "keluar" and row.uang_dari == "uang_pribadi" and row.dipakai_untuk == "usaha"
+    )
+    usaha_ke_pribadi = sum(
+        nominal(row) for row in rows
+        if row.jenis == "keluar" and row.uang_dari == "kas_usaha" and row.dipakai_untuk == "pribadi"
+    )
+    pengeluaran_dari_kas_usaha = sum(
+        nominal(row) for row in rows if row.jenis == "keluar" and row.uang_dari == "kas_usaha"
+    )
+    perubahan_saldo = pemasukan - pengeluaran_dari_kas_usaha
+    saldo_awal_nominal = saldo_awal.nominal if saldo_awal else None
+
+    return jsonify(
+        bulan=bulan,
+        pemasukan=pemasukan,
+        pengeluaran_usaha=pengeluaran_usaha,
+        pribadi_ke_usaha=pribadi_ke_usaha,
+        usaha_ke_pribadi=usaha_ke_pribadi,
+        perubahan_saldo=perubahan_saldo,
+        saldo_awal=saldo_awal_nominal,
+        saldo_akhir=(saldo_awal_nominal + perubahan_saldo) if saldo_awal_nominal is not None else None,
+        transaksi_tercatat=len(rows),
+    )
+
+
+@app.put("/api/saldo-awal")
+def simpan_saldo_awal():
+    data = request.get_json(silent=True) or {}
+    bulan = str(data.get("bulan", ""))
+    raw_nominal = str(data.get("nominal", "")).strip()
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", bulan):
+        return jsonify(error="Format bulan harus YYYY-MM."), 400
+    if not re.fullmatch(r"\d+", raw_nominal):
+        return jsonify(error="Saldo awal harus berupa angka nol atau lebih."), 400
+    nominal = int(raw_nominal)
+
+    with Session(engine) as s:
+        row = s.get(SaldoAwalBulanan, bulan)
+        if row is None:
+            row = SaldoAwalBulanan(bulan=bulan, nominal=nominal)
+            s.add(row)
+        else:
+            row.nominal = nominal
+        s.commit()
+    return jsonify(ok=True, bulan=bulan, nominal=nominal)
+
+
+def proses_pesan(pesan, telegram_update_id=None):
+    pesan = str(pesan or "").strip()
     if not pesan:
-        return jsonify(error="Pesan masih kosong."), 400
+        return {"error": "Pesan masih kosong."}, 400
     if len(pesan) > MAX_CHARS:
-        return jsonify(error=f"Pesan terlalu panjang (maks {MAX_CHARS} karakter)."), 400
+        return {"error": f"Pesan terlalu panjang (maks {MAX_CHARS} karakter)."}, 400
     if not os.getenv("GEMINI_API_KEY"):
-        return jsonify(error="GEMINI_API_KEY belum diatur di file .env."), 500
+        return {"error": "GEMINI_API_KEY belum diatur di file .env."}, 500
+
+    if telegram_update_id is not None:
+        with Session(engine) as s:
+            if s.get(TelegramUpdate, telegram_update_id):
+                return {"already_processed": True, "rows": []}, 200
+
     try:
         resp = get_client().chat.completions.create(
             model=MODEL,
@@ -181,20 +368,30 @@ def proses():
         )
         items = json.loads(resp.choices[0].message.content).get("transaksi", [])
     except json.JSONDecodeError:
-        return jsonify(error="Model mengembalikan format yang tidak valid. Coba lagi."), 502
+        return {"error": "Model mengembalikan format yang tidak valid. Coba lagi."}, 502
     except Exception as exc:
-        return jsonify(error=f"Gagal memanggil model: {exc}"), 502
+        return {"error": f"Gagal memanggil model: {exc}"}, 502
 
     items = [i for i in items if isinstance(i, dict)]
     if not items:
-        return jsonify(error="Tidak ada transaksi yang terdeteksi di pesan ini."), 422
+        return {"error": "Tidak ada transaksi yang terdeteksi di pesan ini."}, 422
 
     now = datetime.now(WITA)  # tanggal & jam = waktu saat pesan diinput
     with Session(engine, expire_on_commit=False) as s:
+        if telegram_update_id is not None and s.get(TelegramUpdate, telegram_update_id):
+            return {"already_processed": True, "rows": []}, 200
         rows = [Transaksi(tanggal=now.date(), jam=now.strftime("%H:%M"), **normalisasi(i, pesan)) for i in items]
         s.add_all(rows)
+        if telegram_update_id is not None:
+            s.add(TelegramUpdate(update_id=telegram_update_id))
         s.commit()
-        return jsonify(rows=[to_dict(r) for r in rows])
+        return {"rows": [to_dict(r) for r in rows]}, 200
+
+
+@app.post("/api/proses")
+def proses():
+    payload, status = proses_pesan((request.get_json(silent=True) or {}).get("pesan", ""))
+    return jsonify(payload), status
 
 
 @app.get("/api/transaksi")
